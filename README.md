@@ -1,5 +1,7 @@
 # Ohgetsu Engine Toolkit
 
+![Ohgetsu Engine Toolkit：桜月引擎逆向笔记与汉化工具集](docs/readme-hero.svg)
+
 > 桜月（Ohgetsu）引擎逆向笔记与汉化工具集 —— 以《Silvery White ～君と出逢った理由～》(2006) 为样本整理。
 
 一套可复用的工具和文档，用于处理这个 2006 年老引擎的常见汉化需求：脚本解包/回写、自绘字库（专用字库）、
