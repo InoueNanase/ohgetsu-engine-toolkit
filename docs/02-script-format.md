@@ -6,11 +6,21 @@
 
 ```
 指令 4 字节:  [u8 opcode][u24 param]        小端
-常见 opcode:  0xA0 0xA1 0xA2 0xA3 0xA4 0xA8 0xAA 0xAB 0xAC 0xAD
-             0x000000 视为 nop
+常见 opcode:
+  0xA0  场景 / 画面 / 演出控制（如 0xA0 0x05/0x08 后常跟 0xA7 资源 ID）
+  0xA1  音频 / 系统控制
+  0xA2  变量 / 分支条件
+  0xA3  脚本跳转（目标 script ID）
+  0xA4  选项 / 菜单
+  0xA7  视觉资源 ID（16 位小端）
+  0xA8  说话人名起始（后接 Shift-JIS 人名 + 0xA9 结束）
+  0xAA  正文对话起始
+  0xAB  正文对话结束
+  0xAC  脚本内 24 位字节偏移跳转
+  0xAD  标志位 / 回想条件
 ```
 
-文本不是独立资源，而是**内联在 `0xAA` 指令后面**：
+正文文本不是独立资源，而是**内联在 `0xAA` 指令后面**：
 
 ```
 AA 00 <index:u16 le>  +  Shift-JIS 文本  +  [00 00]  +  AB 00 00 00
@@ -32,7 +42,7 @@ AA 00 <index:u16 le>  +  Shift-JIS 文本  +  [00 00]  +  AB 00 00 00
 ## 2. 解析
 
 ```bash
-python tools/script_tool.py parse dec.bin > entries.json
+python tools/script_tool.py parse dec.bin entries.json
 ```
 
 输出每条文本的：
@@ -48,37 +58,53 @@ python tools/script_tool.py parse dec.bin > entries.json
 - `text_len`：原文**字节数**（不是字符数）
 - `tail`：文本后紧跟的 `00 00` 数量（0 或 2）
 
-## 3. 回写策略：定长替换
+## 3. 回写策略：定长替换与致命 `0x00` 填充坑
 
-中文（GBK）通常比日文（Shift-JIS）短，所以用**定长覆盖**：
+中文译文通常比日文（Shift-JIS）短，所以采用**定长覆盖**，使后续所有 `0xAC` 跳转偏移与 `index` 无需重算：
 
 ```
-新文本字节数 <= 原文本字节数
-剩余空间用 0x00 填充
+新文本字节数 <= 原文本字节数 (text_len)
+剩余空隙必须用 Shift-JIS 全角空格 (81 40) 填满；若剩 1 字节再补半角空格 (20)
 ```
 
-好处：后续所有指令、跳转偏移、`index` 都不用重算 —— 整个脚本长度不变。
-代价：超长译文无法写入，需要「吃掉尾部空指令 / 排版压缩」等技巧（见 `06`）。
+### ⚠️ 致命坑：绝对不能用 `0x00` 填充，也不能吃掉尾部 `00 00`
+
+初版曾用 `0x00` 补齐剩余字节并吃掉条目后的 `00 00`，实机运行会出现**第一句正常显示、随后彻底卡死**（CPU 0%、窗口响应消息但点击无法推进对话）。
+
+原因：引擎读到第一个 `0x00` 后即结束文本解析，并把后面的字节当作**指令流**执行；连续的 `0x00` 填充破坏了原本的 `[文本 N 字节][00 00][AB 00 00 00]` 边界对齐。
+
+正确填充逻辑（已在 `tools/script_tool.py` 修复）：
+
+```python
+pad = cap - len(enc)
+fill = b"\x81\x40" * (pad // 2) + (b"\x20" if pad % 2 else b"")
+buf[off:off + cap] = enc + fill
+```
+
+命令行用法：
 
 ```bash
-python tools/script_tool.py apply dec.bin trans.jsonl out.bin
-# trans.jsonl: {"off": 1238, "text": "译文"}
+# 推荐：配合 make_charmap.py 生成的 charmap.json，把中文编码为自定义 JIS 码位
+python tools/script_tool.py apply dec.bin trans.jsonl out.bin --charmap charmap.json
+
+# 校验回写后条目结构与字节长度严格不变
+python tools/script_tool.py verify dec.bin out.bin
 ```
 
 `apply` 会做三件事：
 
 1. 按 `text_off` 定位原文；
-2. 校验 GBK 编码长度 ≤ 原字节数（超长直接报错，不静默截断）；
-3. 写入 + 补零。
+2. 校验编码长度 ≤ `text_len`（超长直接跳过并报错，绝不静默截断，也不吃掉尾部 `00 00`）；
+3. 写入并用 `81 40` / `20` 空格补齐。
 
 ## 4. 编码选择
 
 | 环节 | 编码 | 理由 |
 |---|---|---|
 | 原文读取 | CP932（Shift-JIS） | 引擎原生编码 |
-| 译文写入 | GBK（CP936） | 与自绘字库的字符集一致；且单字 2 字节 |
-| 字库码位 | JIS 汉字区 | 见 `03` |
+| 正文回写 | 自定义 Shift-JIS 码位（`charmap.json`） | 与 `font.bin` 的 JIS X 0208 槽位一一对应，绕开系统区域限制 |
+| EXE 标题/弹窗 | GBK（CP936） | Windows 原生窗口标题栏与 `MessageBoxA` 直接走系统编码 |
 
-GBK 与 Shift-JIS 都是双字节，字节长度一一对应，这是定长替换可行的前提。
-但要注意：GBK 的标点、全角字符与 SJIS 宽度一致（都是 2 字节），ASCII 段一致（1 字节），
-所以只要原文/译文都用对应编码，字节数比较是有意义的。
+由于自绘字库映射池全部落在合法的 Shift-JIS 双字节区间（`0x889F..0xEAA4`），
+因此既满足脚本解析器的 Shift-JIS 字节合法性检查，又与原日文单字等宽（2 字节），
+且在任意系统区域下都不依赖 Locale Emulator 即可正常显示剧情中文。

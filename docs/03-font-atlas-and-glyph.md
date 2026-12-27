@@ -1,124 +1,108 @@
-# 03 · 字体图集与专用字库
+# 03 · 字体图集与专用字库（v2 直写方案）
 
 这是整个汉化工程里最核心、也最容易翻车的部分。
 
-## 1. 引擎的字体模型
+> **重要更正（v2 反汇编实证）**：早期笔记曾误将图集单元格写成 `32×16`、总槽位 `12,288`，
+> 并采用 `winmm.dll` 运行时 hook 拦截 `GetGlyphOutlineA`。后经完整反汇编 `SilveryWhite.exe`
+>（`0x407140` / `0x407340` / `0x4077CD` / `0x4078C0` / `0x410A60` / `0x410B67`）查明了
+> 引擎真实模型与旧方案笔画空心的根因，**现已全面切换为直接写入 26×26 图集槽位的零失真方案**。
 
-游戏启动时**一次性**把 JIS 全字符集（约 8,800 个码位）用
-`gdi32!GetGlyphOutlineA` 栅格化，结果写进 `font.bin`，运行期只从这张纹理里贴字。
+---
 
-也就是说：
+## 1. 引擎的真实字体模型（已从二进制反汇编验证）
 
-- 游戏不读系统字体，**改系统字体没用**；
-- 译文里的字必须事先"画"进 `font.bin`；
-- 码位（字符编码）到图集槽位的映射由**游戏内部表**决定，我们只能复用现有码位。
+游戏启动时检查 `font.bin` 是否存在；若不存在，则用 `gdi32!GetGlyphOutlineA` 将
+JIS X 0208 字符集栅格化并落盘为 `font.bin`。运行期只从 `font.bin` 贴图，不调用系统字体。
 
-## 2. font.bin 布局
-
-| 项目 | 值 |
+| 项目 | 真实规格 |
 |---|---|
-| 总尺寸 | 1024 × 6144 |
-| 像素格式 | 32bpp BGRA（alpha 在第 4 字节） |
-| 单元格 | 32 × 16 像素（宽 × 高） |
-| 网格 | 每行 32 格，每张纹理 1024×1024 → 2048 格 |
-| 纹理数 | 6 张（共 12288 个槽位） |
-| 槽位换算 | `tex = idx // 2048`, `cx = (idx % 2048) % 32`, `cy = (idx % 2048) // 32` |
+| 文件大小 | 固定 **25,165,824 字节**（`0x1800000`） |
+| 纹理结构 | **6 张 1024×1024** 纹理，32bpp BGRA（`D3DFMT_A8R8G8B8`，低配回退 `D3DFMT_A4R4G4B4`） |
+| 像素约定 | 前景 RGB **必须恒为 `(255, 255, 255)`**，灰度 alpha 存放在第 4 字节 |
+| 单元格尺寸 | **`26 × 26` 像素**（每行 `39` 格，每张纹理 `39 × 39 = 1,521` 格，`x/y >= 1014` 为留白） |
+| 总槽位数 | JIS X 0208 全部 `94 × 94 = 8,836` 槽 |
+| D3D9 渲染 | 800×600 后备缓冲上 1:1 `26×26` 点采样贴图（`D3DTEXF_POINT`，`-0.5f` 像素中心偏移）；先在 `(+2,+2)` 画纯黑阴影，再在 `(0,0)` 用 `TEXTURE * DIFFUSE` 做 sRGB Alpha 混合 |
 
-单元格内字形**垂直居中偏上**，宽度一般 23~25px（不是固定 32px），
-所以字体图集里的字形是"每字一个 bbox"的稀疏贴图，不是等宽网格点阵。
+精确槽位换算公式（`0x410A60` + `0x410B67..0x410BD3`，已在 `tools/font_tool.py` 实现）：
 
-> 实测游戏请求的字形黑盒约 23~25px，因此自绘源字形取 **24px**（原生抗锯齿）
-> 或 26px 缩小到 24px 效果最佳，过小会断裂、过大会糊。
-
-## 3. 字形注入（build-time hook）
-
-思路：不自己算槽位，而是**骗过游戏**——让它在栅格化字形时拿到我们的位图，
-它自己会把结果写进 `font.bin`。
-
-实现方式：`winmm.dll` 代理（`tools/winmm_glyph_hook.c`）。
-
-```
-游戏 exe
-  └─ 加载 winmm.dll（我们的代理）
-       ├─ 192 个导出全部转发给系统 winmm_real.dll（少一个就加载失败）
-       └─ DllMain: IAT 补丁 gdi32!GetGlyphOutlineA -> my_ggo
-                     │
-                     ├─ 保存 6 个参数 + 返回地址
-                     ├─ 把栈上返回地址换成 post_handler
-                     └─ 尾跳原函数（原函数 ret 后直接进 post_handler）
-post_handler:
-  ├─ 返回值 r = 原函数结果（GGO_GRAY8_BITMAP 时为写入的字节数，失败 -1）
-  ├─ 若 uChar 命中我们的字形表：把缓冲区的位图替换成自绘字形（缩放 + 居中）
-  └─ jmp 回原返回地址
+```python
+# 1) Shift-JIS -> JIS X 0208 (jhi, jlo 均在 0x21..0x7E)
+k = (jhi - 0x21) * 94 + (jlo - 0x21)   # 0 .. 8835
+tex = k // 1521                        # 0 .. 5
+rem = k % 1521
+x0 = (rem % 39) * 26                   # 0 .. 988 (x0 + 26 <= 1014)
+y0 = (rem // 39) * 26                  # 0 .. 988 (y0 + 26 <= 1014)
 ```
 
-**为什么要改写返回地址**：直接 `call` 原函数再 `jmp` 回去，需要自己平衡栈
-（`ret 24` 的 stdcall 清理），而 MinGW 在 `call` 之后会生成 `sub esp` 而不是 `add esp`，
-导致栈错位崩溃。改写返回地址可以让原函数自己 `ret 24`，栈由它清理，我们只做后处理。
+> **切记保持 RGB = (255, 255, 255)**：即使 `alpha == 0` 的透明像素，RGB 也应保持 255；
+> 否则游戏绘制彩色文字（白/青/黄/红等 `TEXTURE * DIFFUSE` 乘法）时会出现灰边或变色。
 
-关键细节：
+---
 
-- 只在 `(fuFormat & 0x0F) == 6`（`GGO_GRAY8_BITMAP`）时替换；
-- `stride = (gmBlackBoxX + 3) & ~3`（4 字节对齐）；
-- 目标区域先清零，再等比缩放居中；
-- 尺寸一致时**直接 memcpy**，避免不必要的重采样；
-- 不一致时用**面积平均**下采样（最近邻会造成笔画断裂）。
+## 2. 推荐方案：直接写入 26×26 高清图集（`tools/direct_font.py`）
 
-由于游戏会把结果落盘，**最终补丁不需要任何 DLL** —— hook 只是一次性生成工具。
-
-## 4. 自绘字形渲染管线（`tools/glyph_render.py`）
-
-要点是"窗口"的取法，而不是渲染 API：
-
-1. **墨迹并集窗口**：先渲染一组参考字
-   （`永国目田由甲申一丨丶口中日月目自明言高`），取墨迹并集的外接框，
-   按 `max(w,h) * 1.04` 取正方形窗口。
-   不能用「字身框」——雅黑这类字体的墨迹会超出字身框（尤其底部），直接裁会切掉笔画。
-2. **逐字扩窗兜底**：单字如果墨迹超出该窗口，就把窗口向外扩到完全容纳墨迹（每边留 1px），
-   这样长撇、长竖、繁体深字不会被截断。
-3. **缩放**：`super` 模式 = 4 倍超采样后盒式下采样；`native` 模式 = 直接用
-   `ANTIALIASED_QUALITY` 渲染到目标尺寸（更锐利，推荐）。
-4. **gamma**：`v' = (v/255)^γ * 255`，γ < 1 加粗墨迹（雅黑在 24px 偏细），
-   实践中 `γ = 0.95` 观感最好。
+不再编译/注入 `winmm.dll`，也不需要启动游戏生成缓存；直接以原版日文 `font.bin` 为底图，
+用 FreeType（Pillow）高精度栅格化每个字形并精确写入对应的 `26×26` 槽位（3,200+ 字耗时 < 1 秒）：
 
 ```bash
-python tools/glyph_render.py --face "Microsoft YaHei" --size 24 \
-    --mode native --gamma 0.95 --chars used_chars.txt --out glyphs/
+# 1) 分配码位（JIS 汉字池 0x889F..0xEAA4 + 保护集 + 标点复用）
+python tools/make_charmap.py used_chars.txt charmap.json --protect protected.txt
+
+# 2) 直接生成并全量校验中文字库 font.bin
+python tools/direct_font.py \
+    --orig-font orig_font.bin \
+    --charmap charmap.json \
+    --out font_cn.bin \
+    --font NotoSansSC --weight 470 --size 24 --gamma 0.94 --mode native
+
+# 3) 生成图集网格预览图（26x26 网格，用于肉眼验收）
+python tools/font_tool.py info  font_cn.bin
+python tools/font_tool.py sheet font_cn.bin 0 128 preview_punct.png
+python tools/font_tool.py sheet font_cn.bin 0x889F 128 preview_cn.png
 ```
 
-输出 `glyphs/<码位>.pgm`（ASCII PGM，便于肉眼检查）+ `glyphs/index.json`。
+### 高清观感与零裁切的 4 个关键设计
 
-## 5. 码位分配（`tools/make_charmap.py`）
+1. **全局基线校准**：先对一组典型结构参考汉字（`永国目田由甲申中日月明言高察觉谎不`）取中位光学中心，
+   锁定对齐到 26×26 槽位内的 `(12.5, 12.0)`，彻底消除字形上下跳动。
+2. **零裁切放置级联**：严格检查所有 `alpha > 0` 像素不出 `[1..24]` 安全框（上下左右各留 1px 呼吸，防点采样渗色与截断）：
+   - `direct`：基准字号（24px）直接放入；
+   - `hshift`：垂直合法时允许 ≤ 2px 水平微调（锁死基线）；
+   - `vresize`：超宽/超高字按 23..18px 矢量重栅格化（保持清晰度）；
+   - `dash`：破折号（`—`/`―`）横向无缝铺满 `0..25`，保证连续“——”无断缝；
+   - `lanczos`：极端笔画字按比例兜底缩放。
+3. **统一重绘复用的 `0x81xx` 标点**：默认一并重绘被复用的 32 个全角标点，避免日文原版细标点与新中文字体风格割裂（加 `--no-punct` 可跳过）。
+4. **轻度 Alpha 伽马（`γ = 0.94`）与自动校验**：兼顾白色前景抗锯齿锐度与 `(+2,+2)` 纯黑阴影不发胖；写入后自动验证文件大小、保护码位逐字节一致、留白区一致、RGB=255、零贴边裁切、零空白以及 `A4R4G4B4` 低配回退下可见性。
 
-图集槽位是有限的，必须复用日文码位：
+---
+
+## 3. 码位分配（`tools/make_charmap.py`）
 
 | 规则 | 说明 |
 |---|---|
-| 分配池 | `0x889F .. 0xEAA4`（JIS 第一/第二水准汉字区，共 6398 个） |
-| 保护集 | 约 63 个（角色名、菜单用字）保留日文字形，不参与分配 |
-| ASCII | 直接用原码位（不占新槽） |
-| 标点复用 | 「」『』、。！？等日文已有且形状一致的直接复用 |
-| 其余 | 简体汉字、中文逗号等逐个分配新码位 |
+| 分配池 | `0x889F .. 0xEAA4`（JIS 第一/第二水准汉字区，共 6,398 个槽位） |
+| 保护集 | 保留日文字形的码位（如角色名、未汉化硬编码菜单字），绝不覆盖 |
+| ASCII | 直接用原单字节码位（不占汉字槽） |
+| 标点复用 | 「」『』、。！？等复用原 `0x81xx` 码位，并由 `direct_font.py` 统一重绘字形 |
+| 简体汉字 | 从分配池顺序分配；全量 34,702 条对话实测使用 ~3,214 槽，余量充足 |
 
-实测 34,702 条对话用掉约 876 个码位，容量充足。
+> **切勿随意改动已发布补丁的 `charmap.json` 顺序**：`SCRIPT.PAC` 已按该映射编码；
+> 后续补字只能**追加新码位**，然后同时重跑 `direct_font.py` 与 `script_tool.py`。
 
-```bash
-python tools/make_charmap.py used_chars.txt charmap.json
-```
+---
 
-`charmap.json`：`{"map": {"你": 34975, ...}, "pool_start": 34975, "protected": [...]}`
+## 4. 历史方案与踩坑记录：为什么淘汰 `winmm.dll` hook
 
-## 6. 直接写图集（备选方案，`tools/font_tool.py`）
+仓库仍保留了早期 `tools/winmm_glyph_hook.c`、`tools/winmm_fwd.def`、`tools/gdirender.py` 与 `tools/glyph_render.py` 供逆向参考，但**不建议在新项目中使用 hook 方式造字**，原因如下（均已从反汇编证实）：
 
-如果不想注入 DLL，也可以把渲染好的字形直接 stamp 进 `font.bin` 的槽位：
+1. **致命的 `movsx * 4` 符号扩展漏洞（笔画空心根因）**：
+   Windows `GGO_GRAY8_BITMAP` 返回的灰度范围是 **`0..64`**（共 65 级），而非 `0..255`！
+   `SilveryWhite.exe`（`0x4077CD..0x40780D`）读取字节后执行的是**有符号扩展乘 4**（`movsx edx, byte ptr [esi]; imul edx, 4`）：
+   - `64..127` 全部饱和成 `255`（抗锯齿退化成硬锯齿）；
+   - `128..255` 被当成负数，低 8 位回绕产生透明空洞（导致笔画内部被挖空、边缘发灰）。
+   *(若仍要使用 `winmm_glyph_hook.c`，必须先把 0..255 量化映射到 0..64 再写入缓冲！)*
+2. **宿主 `GLYPHMETRICS` 污染**：
+   hook 回调未同步改写 `lpgm->gmBlackBoxX/Y` 与 `gmptGlyphOrigin`，导致中文字被强行挤进该 SJIS 码位原日文汉字的随机尺寸框里，实际只剩约 `19×20px` 且基线乱跳。
+3. **维护成本高**：需要 32 位 MinGW 工具链、转发全部 192 个 winmm 导出、绕过 GCC stdcall 栈平衡 bug（改写返回地址尾跳），且需要真实启动一次游戏才能落盘 `font.bin`。
 
-```bash
-python tools/font_tool.py info  font.bin
-python tools/font_tool.py dump  font.bin 34975 out.pgm
-python tools/font_tool.py stamp font.bin glyphs/ out_font.bin --charmap charmap.json
-python tools/font_tool.py sheet font.bin 34000 80 preview.png
-```
-
-`stamp` 会按 `charmap.json` 的码位 → 槽位关系写入，单元格内居中。
-这条路更简单，但要注意：写进去的字形尺寸必须和游戏请求的黑盒接近，
-否则显示时会二次缩放，边缘发虚。
+相比之下，`tools/direct_font.py` 纯 Python 离线直写，不到 1 秒即可产出像素级完美的 26×26 字库，且无需任何 DLL。

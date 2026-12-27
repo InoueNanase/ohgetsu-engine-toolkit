@@ -1,14 +1,16 @@
 # 04 · EXE 补丁
 
-这个引擎的 EXE 没有任何 integrity check，可以放心改字节。下面两类补丁都做成了
-**幂等**的：重复执行不会二次破坏，适合写进构建脚本。
+这个引擎的 EXE 没有任何 integrity check，可以放心改字节。以下三类补丁全部做成了
+**幂等**的：重复执行不会二次破坏，适合写进自动化构建脚本。
 
 `tools/patch_exe.py` 实现了全部补丁：
 
 ```bash
+python tools/patch_exe.py status     game.exe                                    # 打印当前补丁状态
 python tools/patch_exe.py title      game.exe --title "SilveryWhite ～与你相遇的理由～"
-python tools/patch_exe.py fullscreen game.exe
-python tools/patch_exe.py dump       game.exe          # 打印当前补丁状态
+python tools/patch_exe.py dialogs    game.exe                                    # 7 处原生确认弹窗
+python tools/patch_exe.py fullscreen game.exe                                    # 高 DPI / 高刷屏全屏修复
+python tools/patch_exe.py all        game.exe                                    # 一键打齐以上全部补丁
 ```
 
 > 偏移基于《Silvery White》2006-09-29 版 `SilveryWhite.exe`（442,368 字节）。
@@ -16,7 +18,7 @@ python tools/patch_exe.py dump       game.exe          # 打印当前补丁状�
 
 ---
 
-## 1. 标题本地化（字符串替换）
+## 1. 标题与退出确认本地化（字符串替换）
 
 标题在 EXE 里是 Shift-JIS 字符串 `SilveryWhite ～君と出逢った理由～`（33 字节），
 共 7 处，其中 1 处嵌在退出确认串 `…を終了しますか？` 里。
@@ -34,7 +36,27 @@ python tools/patch_exe.py dump       game.exe          # 打印当前补丁状�
 2. 新串**不能比原串长** —— 这些字符串在 rodata 里紧邻排列，越界会覆盖后面的数据。
 3. 只用 ASCII + 全角字符时字节数可控；换成更长的中文标题要重新核算。
 
-## 2. 全屏崩溃修复（两个独立缺陷）
+---
+
+## 2. 游戏内原生系统确认弹窗本地化（7 处）
+
+除了退出游戏外，返回标题画面、返回上一个选项、覆盖存档时的原生 Windows `MessageBoxA` 弹窗文案同样硬编码在 EXE 的 `.rdata` 段中（CP932），直接替换为等长或更短的 GBK 串（尾部补 `0x00`）：
+
+| 文件偏移 | 原文 (CP932) | 替换文案 (GBK) | 用途 |
+|---|---|---|---|
+| `0x3BD60` | `確認` | `确认` | 弹窗标题 |
+| `0x3BD9C` | `選択` | `选择` | 返回标题弹窗标题 |
+| `0x3BDA4` | `タイトル画面に戻りますか？` | `要返回标题画面吗？` | 返回标题正文 |
+| `0x3BDC0` | `選択` | `选择` | 返回选项弹窗标题 |
+| `0x3BDC8` | `前の選択肢に戻りますか？` | `要返回上一个选项吗？` | 返回上一选项正文 |
+| `0x3BDE4` | `セーブ` | `存档` | 存档弹窗标题 |
+| `0x3BDEC` | `上書きしますか？` | `确定要覆盖吗？` | 覆盖存档正文 |
+
+> 说明：标题与系统弹窗走 Win32 ANSI API（`CP_ACP`），在简体中文 Windows 下直接正常显示；非简体中文区域下仅弹窗可能乱码，不影响游戏内剧情与 UI 贴图。
+
+---
+
+## 3. 全屏崩溃修复（两个独立缺陷）
 
 ### 症状
 
@@ -105,32 +127,11 @@ ChangeDisplaySettingsA(flags=0x4, dm.dmFields=0x005C0000, dm.dmDisplayFrequency=
 给 exe 加 `HIGHDPIAWARE` 兼容标志看似能解决，实际会让游戏按 `96/DPI` 自行缩放，
 窗口直接缩成 537×427，点击坐标全错。**放弃这条路**。
 
-## 3. 补丁的工程化
+---
 
-`rebuild.py`（本项目私有）里的做法值得借鉴：
+## 4. 补丁的工程化与校验
 
-- 补丁函数**只改打包产物**，`_backup_orig` 永远是原版，随时可回滚；
+- 补丁函数**只改打包产物**，原版备份永远不动，随时可回滚；
 - 每个补丁先校验目标字节，命中才写，重复执行无副作用；
-- 顺序有依赖时（标题 vs 退出确认）在函数内注释说明；
-- 打完补丁打印命中数量，构建日志里能直接看出是否生效。
-
-## 4. 校验
-
-改完 EXE 后，最快的功能验证不是肉眼看：直接读窗口标题。
-
-```python
-import ctypes
-u = ctypes.windll.user32
-buf = ctypes.create_string_buffer(256)
-u.GetWindowTextA(hwnd, buf, 256)
-print(buf.raw.split(b"\x00")[0].decode("gbk"))
-```
-
-全屏则用 `GetWindowRect` + `GetSystemMetrics(0)` 对拍：
-
-```
-进全屏: 窗口 (0,0,800,600)，桌面 800x600，IsWindowVisible = True
-退全屏: 窗口恢复原尺寸，桌面恢复原分辨率，IsWindowVisible = True
-```
-
-如果 `IsWindowVisible` 变 False 而进程还活着 —— 就是本文档描述的死循环。
+- 打完补丁用 `python tools/patch_exe.py status game.exe` 一眼确认全部 3 项状态；
+- 全屏往返可用 `GetWindowRect` + `GetSystemMetrics(0)` + `IsWindowVisible` 自动化对拍。

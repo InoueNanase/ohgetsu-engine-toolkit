@@ -8,23 +8,38 @@
 
 文本没有长度字段，只能读到第一个非法 Shift-JIS 字节为止。
 
+重要注意事项（实机验证）：
+    定长回写时，译文比原文短产生的剩余字节 **绝对不能用 0x00 填充**，也不要吃掉
+    条目末尾的 00 00！引擎会把文本区之后的 0x00 当指令流解析，导致对话停滞卡死。
+    正确做法是用 Shift-JIS 全角空格 (81 40) 填满余量，若剩 1 字节再补半角空格 (20)。
+
 用法:
-    python script_tool.py parse  <script_dec.bin> [out.json]      解析
-    python script_tool.py apply  <script_dec.bin> <trans.jsonl> <out.bin>
-    python script_tool.py verify <src.bin> <dst.bin>              回写后校验
+    python script_tool.py parse  <script_dec.bin> [out.json]
+    python script_tool.py apply  <script_dec.bin> <trans.jsonl> <out.bin> [--charmap charmap.json]
+    python script_tool.py verify <src.bin> <dst.bin>
 
 trans.jsonl 每行:
-    {"off": 1238, "text": "中文译文"}
-    off 为 script_tool.py parse 输出的 text_off
+    {"off": 1238, "text": "中文译文"}   （也兼容 "zh" 字段）
 """
+import argparse
 import json
 import sys
 
 AA, AB = 0xAA, 0xAB
 
 OPCODES = {
-    0xA0: "text?", 0xA1: "cmd", 0xA2: "cmd", 0xA3: "cmd", 0xA4: "cmd",
-    0xA8: "cmd", 0xAA: "text", 0xAB: "end", 0xAC: "cmd", 0xAD: "cmd",
+    0xA0: "scene/visual/effect",
+    0xA1: "audio/control",
+    0xA2: "var/branch",
+    0xA3: "script_jump",
+    0xA4: "choice/menu",
+    0xA7: "resource_id",
+    0xA8: "speaker_name",
+    0xA9: "speaker_end",
+    0xAA: "text_begin",
+    0xAB: "text_end",
+    0xAC: "offset_jump",
+    0xAD: "flag/branch",
 }
 
 
@@ -37,7 +52,7 @@ def is_sjis_pair(c1: int, c2: int) -> bool:
 
 
 def read_text(buf: bytearray, p: int):
-    """从 p 读 SJIS 文本，返回 (text_bytes, end_offset)"""
+    """从 p 读 SJIS 文本，返回 (text_bytes, end_offset)。"""
     start, n = p, len(buf)
     while p < n:
         c = buf[p]
@@ -54,7 +69,7 @@ def read_text(buf: bytearray, p: int):
 
 
 def parse(buf: bytearray):
-    """扫描全部文本条目"""
+    """扫描全部 0xAA 文本条目。"""
     entries, n, i = [], len(buf), 0
     while i < n - 4:
         if buf[i] == AA and buf[i + 1] == 0x00:
@@ -79,10 +94,33 @@ def parse(buf: bytearray):
     return entries
 
 
-def apply_translations(buf: bytearray, trans: dict) -> tuple:
+def encode_text(text: str, charmap: dict = None) -> bytes:
+    """按 charmap.json 编码为自定义 Shift-JIS 码位流；未提供 charmap 时退回 GBK。"""
+    if charmap is None:
+        return text.encode("gbk")
+    out = bytearray()
+    for ch in text:
+        if ch not in charmap:
+            raise KeyError(ch)
+        code = int(charmap[ch])
+        if code < 0x100:
+            out.append(code)
+        else:
+            out.append((code >> 8) & 0xFF)
+            out.append(code & 0xFF)
+    return bytes(out)
+
+
+def pad_sjis_spaces(length: int) -> bytes:
+    """生成指定字节长度的 Shift-JIS 空格填充（全角 81 40 + 奇数尾字节 20）。"""
+    return b"\x81\x40" * (length // 2) + (b"\x20" if (length % 2) else b"")
+
+
+def apply_translations(buf: bytearray, trans: dict, charmap: dict = None) -> tuple:
     """定长回写。trans: {text_off: 译文}
 
-    返回 (命中数, 跳过列表)。译文 GBK 长度超过原文字节数时跳过（不截断）。
+    返回 (命中数, 跳过列表)。译文长度超过原文字节数时跳过（不截断、不吃尾部 00 00）。
+    余量使用 Shift-JIS 全角空格 (81 40) 填满，避免 0x00 填充引发引擎对话卡死。
     """
     entries = parse(buf)
     by_off = {e["text_off"]: e for e in entries}
@@ -93,72 +131,90 @@ def apply_translations(buf: bytearray, trans: dict) -> tuple:
             skipped.append((off, "偏移未命中"))
             continue
         try:
-            enc = text.encode("gbk")
-        except UnicodeEncodeError as ex:
-            skipped.append((off, f"GBK 不可编码: {ex}"))
+            enc = encode_text(text, charmap)
+        except KeyError as ex:
+            skipped.append((off, f"charmap 缺字符: {ex}"))
             continue
-        if len(enc) > e["text_len"]:
-            skipped.append((off, f"超长 {len(enc)} > {e['text_len']}"))
+        except UnicodeEncodeError as ex:
+            skipped.append((off, f"编码失败: {ex}"))
+            continue
+        cap = e["text_len"]
+        if len(enc) > cap:
+            skipped.append((off, f"超长 {len(enc)} > {cap}"))
             continue
         start = e["text_off"]
-        buf[start:start + e["text_len"]] = enc + b"\x00" * (e["text_len"] - len(enc))
+        buf[start:start + cap] = enc + pad_sjis_spaces(cap - len(enc))
         done += 1
     return done, skipped
 
 
 def _load_trans(path: str) -> dict:
     out = {}
-    for line in open(path, encoding="utf-8"):
+    for line in open(path, encoding="utf-8-sig"):
         line = line.strip()
         if not line:
             continue
         r = json.loads(line)
-        out[int(r["off"])] = r["text"]
+        txt = r["text"] if "text" in r else r["zh"]
+        out[int(r["off"])] = txt
     return out
 
 
 def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
-        return
-    cmd = sys.argv[1]
+    ap = argparse.ArgumentParser(description="桜月引擎脚本解析与定长回写工具")
+    sub = ap.add_subparsers(dest="cmd", required=True)
 
-    if cmd == "parse":
-        src = sys.argv[2]
-        out = sys.argv[3] if len(sys.argv) > 3 else None
-        buf = bytearray(open(src, "rb").read())
+    p_parse = sub.add_parser("parse", help="解析脚本中的全部文本条目")
+    p_parse.add_argument("src")
+    p_parse.add_argument("out", nargs="?", default=None)
+
+    p_apply = sub.add_parser("apply", help="定长回写译文（用 SJIS 空格填充余量）")
+    p_apply.add_argument("src")
+    p_apply.add_argument("trans")
+    p_apply.add_argument("dst")
+    p_apply.add_argument("--charmap", default=None, help="make_charmap.py 生成的 charmap.json")
+
+    p_verify = sub.add_parser("verify", help="校验回写前后脚本条目结构一致性")
+    p_verify.add_argument("src")
+    p_verify.add_argument("dst")
+
+    a = ap.parse_args()
+
+    if a.cmd == "parse":
+        buf = bytearray(open(a.src, "rb").read())
         ents = parse(buf)
         chars = sum(len(e["sjis"]) for e in ents)
-        print(f"{src}: {len(buf):,} 字节  条目 {len(ents):,}  字符 {chars:,}")
-        if out:
-            json.dump(ents, open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-            print(f"-> {out}")
+        print(f"{a.src}: {len(buf):,} 字节  条目 {len(ents):,}  字符 {chars:,}")
+        if a.out:
+            json.dump(ents, open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+            print(f"-> {a.out}")
 
-    elif cmd == "apply":
-        src, trans_path, dst = sys.argv[2], sys.argv[3], sys.argv[4]
-        buf = bytearray(open(src, "rb").read())
-        trans = _load_trans(trans_path)
-        done, skipped = apply_translations(buf, trans)
-        open(dst, "wb").write(buf)
-        print(f"回写 {done}/{len(trans)} 条 -> {dst}（长度不变: {len(buf):,}）")
+    elif a.cmd == "apply":
+        buf = bytearray(open(a.src, "rb").read())
+        trans = _load_trans(a.trans)
+        cmap = None
+        if a.charmap:
+            cm = json.load(open(a.charmap, encoding="utf-8"))
+            cmap = cm.get("map", cm)
+        done, skipped = apply_translations(buf, trans, charmap=cmap)
+        open(a.dst, "wb").write(buf)
+        print(f"回写 {done}/{len(trans)} 条 -> {a.dst}（长度不变: {len(buf):,}）")
         for off, why in skipped[:20]:
             print(f"  跳过 off={off}: {why}")
         if len(skipped) > 20:
             print(f"  ... 共 {len(skipped)} 条跳过")
 
-    elif cmd == "verify":
-        a, b = bytearray(open(sys.argv[2], "rb").read()), bytearray(open(sys.argv[3], "rb").read())
-        if len(a) != len(b):
-            print(f"!! 长度不一致: {len(a):,} vs {len(b):,}")
+    elif a.cmd == "verify":
+        a_buf = bytearray(open(a.src, "rb").read())
+        b_buf = bytearray(open(a.dst, "rb").read())
+        if len(a_buf) != len(b_buf):
+            print(f"!! 长度不一致: {len(a_buf):,} vs {len(b_buf):,}")
             return
-        ea, eb = parse(a), parse(b)
+        ea, eb = parse(a_buf), parse(b_buf)
         print(f"条目数 {len(ea)} vs {len(eb)}")
-        bad = [(x['text_off'], y['text_off']) for x, y in zip(ea, eb)
+        bad = [(x["text_off"], y["text_off"]) for x, y in zip(ea, eb)
                if x["text_off"] != y["text_off"] or x["text_len"] != y["text_len"]]
         print("结构一致" if not bad else f"!! {len(bad)} 条结构变化: {bad[:5]}")
-
-    else:
-        print(__doc__)
 
 
 if __name__ == "__main__":
