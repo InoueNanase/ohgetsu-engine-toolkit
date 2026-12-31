@@ -13,9 +13,9 @@
 <text x="640" y="230" text-anchor="middle" font-family="sans-serif" font-size="68" font-weight="bold" fill="#ffffff">Ohgetsu Engine Toolkit</text>
 <text x="640" y="305" text-anchor="middle" font-family="sans-serif" font-size="34" fill="#f3d9e2">桜月引擎逆向笔记与汉化工具集</text>
 <g font-family="sans-serif" font-size="27" fill="#ffffff" text-anchor="middle">
-<rect x="150" y="380" width="280" height="84" rx="16" fill="#ffffff" fill-opacity="0.13"/><text x="290" y="433">PAC / LZSS 解包</text>
-<rect x="500" y="380" width="280" height="84" rx="16" fill="#ffffff" fill-opacity="0.13"/><text x="640" y="433">脚本格式与回写</text>
-<rect x="850" y="380" width="280" height="84" rx="16" fill="#ffffff" fill-opacity="0.13"/><text x="990" y="433">字体图集与字形注入</text>
+<rect x="150" y="380" width="280" height="84" rx="16" fill="#ffffff" fill-opacity="0.13"/><text x="290" y="433">26×26 直写字库</text>
+<rect x="500" y="380" width="280" height="84" rx="16" fill="#ffffff" fill-opacity="0.13"/><text x="640" y="433">TIM2 外挂 UI 汉化</text>
+<rect x="850" y="380" width="280" height="84" rx="16" fill="#ffffff" fill-opacity="0.13"/><text x="990" y="433">弹窗补丁 · 0x00 避坑</text>
 </g>
 <text x="640" y="555" text-anchor="middle" font-family="sans-serif" font-size="25" fill="#ffe9a8">以《Silvery White ～君と出逢った理由～》(2006) 为样本</text>
 </svg>
